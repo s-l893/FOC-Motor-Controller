@@ -52,6 +52,8 @@ extern "C" {
 
 /* USER CODE END EM */
 
+void HAL_TIM_MspPostInit(TIM_HandleTypeDef *htim);
+
 /* Exported functions prototypes ---------------------------------------------*/
 void Error_Handler(void);
 
@@ -70,10 +72,18 @@ void Error_Handler(void);
 #define RCC_OSC_OUT_GPIO_Port GPIOF
 #define ENC_CS_Pin GPIO_PIN_12
 #define ENC_CS_GPIO_Port GPIOB
+#define DIAG_EN_Pin GPIO_PIN_11
+#define DIAG_EN_GPIO_Port GPIOA
 #define T_SWDIO_Pin GPIO_PIN_13
 #define T_SWDIO_GPIO_Port GPIOA
 #define T_SWCLK_Pin GPIO_PIN_14
 #define T_SWCLK_GPIO_Port GPIOA
+#define EN_U_Pin GPIO_PIN_10
+#define EN_U_GPIO_Port GPIOC
+#define EN_V_Pin GPIO_PIN_11
+#define EN_V_GPIO_Port GPIOC
+#define EN_W_Pin GPIO_PIN_12
+#define EN_W_GPIO_Port GPIOC
 #define T_SWO_Pin GPIO_PIN_3
 #define T_SWO_GPIO_Port GPIOB
 

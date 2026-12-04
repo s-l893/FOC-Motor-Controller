@@ -22,7 +22,8 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include <math.h>
+#include <stdio.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -32,7 +33,7 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-
+#define PI 3.14159265358979323846f
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -55,7 +56,9 @@ const osThreadAttr_t defaultTask_attributes = {
   .stack_size = 512 * 4
 };
 /* USER CODE BEGIN PV */
-
+volatile float amplitude;
+volatile float step;
+float angle;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -112,7 +115,21 @@ int main(void)
   MX_SPI2_Init();
   MX_TIM1_Init();
   /* USER CODE BEGIN 2 */
+  // set compare registers to 50% duty cycle
+  __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, 2125);
+  __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_2, 2125);
+  __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_3, 2125);
+  // start pwm
+  HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_1);
+  HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_2);
+  HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_3);
+  // start interupt for tim1
+  HAL_TIM_Base_Start_IT(&htim1);
 
+  //pull motor driver LOW during boot
+  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_12, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_11, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_10, GPIO_PIN_RESET);
   /* USER CODE END 2 */
 
   /* Init scheduler */
@@ -458,7 +475,38 @@ void StartDefaultTask(void *argument)
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
   /* USER CODE BEGIN Callback 0 */
+	if (htim->Instance == TIM1){
+		angle += step;
+		if (angle >= 2*PI){
+			angle = angle - 2*PI;
+		}
+		angle1 = 2125 + amplitude * sinf(angle);
+		angle2 = 2125 + amplitude * sinf(angle + 2*PI/3);
+		angle3 = 2125 + amplitude * sinf(angle + 4*PI/3);
 
+		// clamp to prevent CCRx values from exceeding auto reload value
+		if (angle1 > 4250){
+			angle1 = 4250;
+		}
+		if (angle2 > 4250){
+			angle2 = 4250;
+			}
+		if (angle3 > 4250){
+			angle3 = 4250;
+			}
+
+		TIM1->CCR1 = angle1;
+		TIM1->CCR2 = angle2;
+		TIM1->CCR3 = angle3;
+
+		GPIO_PinState pa11 = HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_11);
+		// fault handling
+		if (!pa11){
+			  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_12, GPIO_PIN_RESET);
+			  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_11, GPIO_PIN_RESET);
+			  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_10, GPIO_PIN_RESET);
+		}
+	}
   /* USER CODE END Callback 0 */
   if (htim->Instance == TIM7)
   {

@@ -33,7 +33,29 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define PI 3.14159265358979323846f
+#define PI              3.14159265358979323846f
+#define TWO_PI          (2.0f * PI)
+
+/* PWM timing. These must match the TIM1 settings in CubeMX. */
+#define PWM_PERIOD      4250.0f          /* TIM1 auto-reload value                      */
+#define PWM_MID         2125.0f          /* 50% duty on every phase = 0 V line-to-line  */
+#define F_UPDATE_HZ     20000.0f         /* TIM1 update interrupt rate (repetition = 1) */
+
+/* Open-loop limits.
+ * AMP_MAX = I_MAX * R_PHASE / V_BUS * PWM_PERIOD
+ * R_PHASE is the per-phase resistance: line-to-line reading / 2 for a wye motor.
+ * TODO: R_PHASE is a deliberately LOW placeholder (low R gives a low, conservative
+ * AMP_MAX). Replace it with your measured value before expecting the motor to turn. */
+#define V_BUS           12.0f            /* bench supply voltage [V]                    */
+#define R_PHASE         0.5f             /* [ohm] PLACEHOLDER - measure and replace     */
+#define I_MAX           0.5f             /* per-phase current limit for first tests [A] */
+#define AMP_MAX         (I_MAX * R_PHASE / V_BUS * PWM_PERIOD)
+#define AMP_LIMIT       ((AMP_MAX) < PWM_MID ? (AMP_MAX) : PWM_MID) /* never exceed 0..ARR */
+
+#define F_ELEC_MAX_HZ   20.0f            /* cap on electrical frequency for now         */
+#define STEP_MAX        (TWO_PI * F_ELEC_MAX_HZ / F_UPDATE_HZ)
+
+#define EN_MASK         (EN_U_Pin | EN_V_Pin | EN_W_Pin)   /* all on GPIOC */
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -56,9 +78,15 @@ const osThreadAttr_t defaultTask_attributes = {
   .stack_size = 512 * 4
 };
 /* USER CODE BEGIN PV */
-volatile float amplitude;
-volatile float step;
-float angle;
+/* Requests: set from the debugger (or later from a task). All default to 0 = idle. */
+volatile float   amplitude;     /* requested amplitude in timer counts, clamped to 0..AMP_LIMIT */
+volatile float   step;          /* requested angle step per update [rad]; sign = direction      */
+volatile uint8_t arm_request;   /* 1 = request driver enable, 0 = disable                       */
+
+/* Status: written only by the TIM1 interrupt */
+volatile uint8_t armed;         /* 1 while the phase enables are high                           */
+volatile uint8_t fault;         /* latched when DIAG_EN drops while armed; cleared by reset     */
+float angle;                    /* electrical angle [rad], 0..2*pi                              */
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -115,21 +143,19 @@ int main(void)
   MX_SPI2_Init();
   MX_TIM1_Init();
   /* USER CODE BEGIN 2 */
-  // set compare registers to 50% duty cycle
-  __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, 2125);
-  __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_2, 2125);
-  __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_3, 2125);
+  /* The phase enables (EN_U/V/W) are already low from MX_GPIO_Init, and from here on
+   * only the TIM1 interrupt drives them (see arm_request). Nothing is enabled at boot. */
+
+  // set compare registers to 50% duty cycle (0 V line-to-line)
+  __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, (uint32_t)PWM_MID);
+  __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_2, (uint32_t)PWM_MID);
+  __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_3, (uint32_t)PWM_MID);
   // start pwm
   HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_1);
   HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_2);
   HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_3);
-  // start interupt for tim1
+  // start the update interrupt for tim1
   HAL_TIM_Base_Start_IT(&htim1);
-
-  //pull motor driver LOW during boot
-  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_12, GPIO_PIN_RESET);
-  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_11, GPIO_PIN_RESET);
-  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_10, GPIO_PIN_RESET);
   /* USER CODE END 2 */
 
   /* Init scheduler */
@@ -308,7 +334,7 @@ static void MX_TIM1_Init(void)
   htim1.Init.CounterMode = TIM_COUNTERMODE_CENTERALIGNED1;
   htim1.Init.Period = 4250;
   htim1.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
-  htim1.Init.RepetitionCounter = 0;
+  htim1.Init.RepetitionCounter = 1;
   htim1.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_ENABLE;
   if (HAL_TIM_Base_Init(&htim1) != HAL_OK)
   {
@@ -476,36 +502,60 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
   /* USER CODE BEGIN Callback 0 */
 	if (htim->Instance == TIM1){
-		angle += step;
-		if (angle >= 2*PI){
-			angle = angle - 2*PI;
-		}
-		angle1 = 2125 + amplitude * sinf(angle);
-		angle2 = 2125 + amplitude * sinf(angle + 2*PI/3);
-		angle3 = 2125 + amplitude * sinf(angle + 4*PI/3);
+		/* No FreeRTOS calls in here: this interrupt sits above the RTOS priority limit. */
 
-		// clamp to prevent CCRx values from exceeding auto reload value
-		if (angle1 > 4250){
-			angle1 = 4250;
-		}
-		if (angle2 > 4250){
-			angle2 = 4250;
-			}
-		if (angle3 > 4250){
-			angle3 = 4250;
-			}
+		/* 1. Supervision. The driver pulls DIAG_EN low when it reports a fault. */
+		uint8_t diag_ok = (HAL_GPIO_ReadPin(DIAG_EN_GPIO_Port, DIAG_EN_Pin) == GPIO_PIN_SET);
 
-		TIM1->CCR1 = angle1;
-		TIM1->CCR2 = angle2;
-		TIM1->CCR3 = angle3;
-
-		GPIO_PinState pa11 = HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_11);
-		// fault handling
-		if (!pa11){
-			  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_12, GPIO_PIN_RESET);
-			  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_11, GPIO_PIN_RESET);
-			  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_10, GPIO_PIN_RESET);
+		if (armed && !diag_ok){
+			fault = 1;                            /* latched until reset */
 		}
+		/* Arming needs a request, a healthy driver, and no latched fault. */
+		armed = (arm_request && diag_ok && !fault);
+
+		/* This interrupt owns the phase enables. BSRR writes are atomic:
+		 * low half sets pins, high half resets them. */
+		if (armed){
+			GPIOC->BSRR = EN_MASK;
+		} else {
+			GPIOC->BSRR = ((uint32_t)EN_MASK) << 16;
+		}
+
+		/* 2. Clamp the requests. Clamping the amplitude (the cause) guarantees every
+		 * duty value stays inside 0..PWM_PERIOD and keeps the sine undistorted. */
+		float amp = armed ? amplitude : 0.0f;     /* read the volatile once */
+		if (amp < 0.0f){
+			amp = 0.0f;
+		}
+		if (amp > AMP_LIMIT){
+			amp = AMP_LIMIT;
+		}
+
+		float dtheta = step;                      /* read the volatile once */
+		if (dtheta > STEP_MAX){
+			dtheta = STEP_MAX;
+		}
+		if (dtheta < -STEP_MAX){
+			dtheta = -STEP_MAX;
+		}
+
+		/* 3. Advance and wrap the electrical angle (works in both directions). */
+		angle += dtheta;
+		if (angle >= TWO_PI){
+			angle -= TWO_PI;
+		} else if (angle < 0.0f){
+			angle += TWO_PI;
+		}
+
+		/* 4. Three sine duties 120 degrees apart, rounded to the nearest count. */
+		uint32_t ccr_u = (uint32_t)(PWM_MID + amp * sinf(angle) + 0.5f);
+		uint32_t ccr_v = (uint32_t)(PWM_MID + amp * sinf(angle + 2.0f*PI/3.0f) + 0.5f);
+		uint32_t ccr_w = (uint32_t)(PWM_MID + amp * sinf(angle + 4.0f*PI/3.0f) + 0.5f);
+
+		/* CCR preload is on, so these take effect at the NEXT update event. */
+		TIM1->CCR1 = ccr_u;
+		TIM1->CCR2 = ccr_v;
+		TIM1->CCR3 = ccr_w;
 	}
   /* USER CODE END Callback 0 */
   if (htim->Instance == TIM7)
